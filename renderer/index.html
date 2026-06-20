@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>RTK GPS — CUAV C-RTK 9Ps</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div id="sidebar">
+    <h1>RTK GPS</h1>
+    <p class="sub">CUAV C-RTK 9Ps · u-blox ZED-F9P</p>
+
+    <div class="card">
+      <label for="portSelect">Serial port</label>
+      <select id="portSelect"><option value="">— scan ports —</option></select>
+      <label for="baudSelect">Baud rate</label>
+      <select id="baudSelect">
+        <option value="38400">38400 (u-blox default)</option>
+        <option value="9600">9600</option>
+        <option value="57600">57600</option>
+        <option value="115200">115200</option>
+        <option value="460800">460800</option>
+      </select>
+      <div class="btn-row">
+        <button id="refreshBtn">Refresh</button>
+        <button id="connectBtn" class="primary">Connect</button>
+      </div>
+      <div class="btn-row">
+        <button id="simBtn">Start simulator</button>
+      </div>
+      <div id="conn" class="status off">Disconnected</div>
+      <div id="health" class="health" hidden></div>
+    </div>
+
+    <div class="card">
+      <h2>Fix</h2>
+      <div class="kv"><span>Status</span><b id="fixStatus">—</b></div>
+      <div class="kv"><span>Latitude</span><b id="lat">—</b></div>
+      <div class="kv"><span>Longitude</span><b id="lon">—</b></div>
+      <div class="kv"><span>Altitude</span><b id="alt">—</b></div>
+      <div class="kv"><span>Satellites</span><b id="sats">—</b></div>
+      <div class="kv"><span>HDOP</span><b id="hdop">—</b></div>
+      <div class="kv"><span>Accuracy (±)</span><b id="acc">—</b></div>
+      <div class="kv"><span>Updated</span><b id="updated">—</b></div>
+    </div>
+
+    <div class="card">
+      <h2>Satellites &amp; signal</h2>
+      <div class="kv"><span>In view</span><b id="satInView">—</b></div>
+      <div class="kv"><span>Tracked (signal)</span><b id="satTracked">—</b></div>
+      <div id="satBars" class="sat-bars"><div class="sat-empty">No satellite data yet</div></div>
+      <div class="sat-legend">
+        <span><i class="dot weak"></i>&lt;25</span>
+        <span><i class="dot mid"></i>25–35</span>
+        <span><i class="dot strong"></i>&gt;35 dBHz</span>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Raw NMEA</h2>
+      <pre id="raw"></pre>
+    </div>
+  </div>
+  <div id="map"></div>
+
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script src="renderer.js"></script>
+</body>
+</html>

@@ -1,0 +1,20 @@
+{
+  "name": "rtkgps",
+  "version": "1.0.0",
+  "description": "Electron app to read CUAV C-RTK 9Ps (u-blox ZED-F9P) GNSS/RTK data over USB and plot it live on a map",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "rebuild": "electron-rebuild -f -w serialport"
+  },
+  "author": "anilmaity",
+  "license": "MIT",
+  "devDependencies": {
+    "electron": "^31.0.0",
+    "@electron/rebuild": "^3.6.0"
+  },
+  "dependencies": {
+    "serialport": "^12.0.0",
+    "@serialport/parser-readline": "^12.0.0"
+  }
+}
