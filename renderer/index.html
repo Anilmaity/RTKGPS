@@ -4,18 +4,33 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>RTK GPS — CUAV C-RTK 9Ps</title>
-  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+  <link rel="stylesheet" href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css" />
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
   <div id="sidebar">
     <h1>RTK GPS</h1>
-    <p class="sub">CUAV C-RTK 9Ps · u-blox ZED-F9P</p>
+    <p class="sub">CUAV C-RTK 9Ps + 2HP · u-blox ZED-F9P</p>
 
     <div class="card">
-      <label for="portSelect">Serial port</label>
-      <select id="portSelect"><option value="">— scan ports —</option></select>
-      <label for="baudSelect">Baud rate</label>
+      <h2>Receivers</h2>
+
+      <label for="posSelect">Rover — position + heading (2HP)</label>
+      <select id="posSelect"><option value="">— scan ports —</option></select>
+      <label class="check"><input type="checkbox" id="uniRover" /> Unicore UM982 rover — send MODE ROVER + heading on connect</label>
+      <div class="btn-row">
+        <button id="posConnectBtn" class="primary">Connect</button>
+      </div>
+      <div id="posConn" class="status off">Disconnected</div>
+
+      <label for="hdgSelect" class="spaced">Heading — separate module (optional)</label>
+      <select id="hdgSelect"><option value="">— scan ports —</option></select>
+      <div class="btn-row">
+        <button id="hdgConnectBtn" class="primary">Connect</button>
+      </div>
+      <div id="hdgConn" class="status off">Disconnected</div>
+
+      <label for="baudSelect" class="spaced">Baud rate (both)</label>
       <select id="baudSelect">
         <option value="38400">38400 (u-blox default)</option>
         <option value="9600">9600</option>
@@ -24,14 +39,45 @@
         <option value="460800">460800</option>
       </select>
       <div class="btn-row">
-        <button id="refreshBtn">Refresh</button>
-        <button id="connectBtn" class="primary">Connect</button>
+        <button id="refreshBtn">Refresh ports</button>
       </div>
-      <div class="btn-row">
-        <button id="simBtn">Start simulator</button>
-      </div>
-      <div id="conn" class="status off">Disconnected</div>
       <div id="health" class="health" hidden></div>
+    </div>
+
+    <div class="card">
+      <h2>Base station (local RTCM)</h2>
+      <label for="baseSelect">Base — C-RTK 9Ps (base)</label>
+      <select id="baseSelect"><option value="">— scan ports —</option></select>
+      <div class="btn-row">
+        <button id="baseConnectBtn" class="primary">Connect</button>
+      </div>
+      <div id="baseConn" class="status off">Disconnected</div>
+      <div id="baseRelay" class="status idle">Idle — connect the base to start survey-in</div>
+      <p class="hint">On connect, the app puts this unit into survey-in and relays its RTCM3 to the 9Ps + 2HP. Survey-in takes ~1–5 min; the rover reaches RTK Fixed once corrections flow. Use this <em>or</em> NTRIP below, not both.</p>
+    </div>
+
+    <div class="card">
+      <h2>RTK corrections (NTRIP)</h2>
+      <label for="ntripHost">Caster host</label>
+      <input id="ntripHost" type="text" placeholder="caster.example.com" autocomplete="off" spellcheck="false" />
+      <div class="ntrip-grid">
+        <div>
+          <label for="ntripPort">Port</label>
+          <input id="ntripPort" type="text" placeholder="2101" autocomplete="off" spellcheck="false" />
+        </div>
+        <div>
+          <label for="ntripMount">Mountpoint</label>
+          <input id="ntripMount" type="text" placeholder="MOUNTPOINT" autocomplete="off" spellcheck="false" />
+        </div>
+      </div>
+      <label for="ntripUser">Username</label>
+      <input id="ntripUser" type="text" autocomplete="off" spellcheck="false" />
+      <label for="ntripPass">Password</label>
+      <input id="ntripPass" type="password" autocomplete="off" />
+      <div class="btn-row">
+        <button id="ntripBtn" class="primary">Start corrections</button>
+      </div>
+      <div id="ntripStatus" class="status idle">NTRIP idle</div>
     </div>
 
     <div class="card">
@@ -40,6 +86,7 @@
       <div class="kv"><span>Latitude</span><b id="lat">—</b></div>
       <div class="kv"><span>Longitude</span><b id="lon">—</b></div>
       <div class="kv"><span>Altitude</span><b id="alt">—</b></div>
+      <div class="kv"><span>Heading (2HP)</span><b id="heading">—</b></div>
       <div class="kv"><span>Satellites</span><b id="sats">—</b></div>
       <div class="kv"><span>HDOP</span><b id="hdop">—</b></div>
       <div class="kv"><span>Accuracy (±)</span><b id="acc">—</b></div>
@@ -63,9 +110,15 @@
       <pre id="raw"></pre>
     </div>
   </div>
-  <div id="map"></div>
+  <div id="map">
+    <div id="basemap-switch">
+      <button data-map="hybrid" class="active">Hybrid</button>
+      <button data-map="satellite">Satellite</button>
+      <button data-map="streets">Streets</button>
+    </div>
+  </div>
 
-  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
   <script src="renderer.js"></script>
 </body>
 </html>

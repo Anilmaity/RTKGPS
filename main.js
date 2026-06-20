@@ -1,7 +1,8 @@
 const { app, BrowserWindow, ipcMain } = require('electron');
 const path = require('path');
+const net = require('net');
 
-// serialport is a native module; load lazily so the app still opens (sim mode)
+// serialport is a native module; load lazily so the app still opens
 // even if the native binary wasn't rebuilt for this Electron version.
 let SerialPort, ReadlineParser;
 try {
@@ -12,9 +13,11 @@ try {
 }
 
 let win;
-let port = null;
-let simTimer = null;
+// Two receivers, keyed by role: 'pos' = C-RTK 9Ps (position/RTK, drives the map),
+// 'hdg' = C-RTK 2HP (dual-antenna heading module, yields heading only).
+const ports = { pos: null, hdg: null, base: null };
 let healthTimer = null;
+let lastGGA = null; // latest position GGA sentence, resent upstream to the NTRIP caster
 
 // macOS exposes built-in pseudo-serial devices that are never a GNSS receiver.
 // Hide them so "no device" is actually detectable and the list isn't cluttered.
@@ -35,8 +38,10 @@ function createWindow() {
 
 app.whenReady().then(createWindow);
 app.on('window-all-closed', () => {
-  closePort();
-  stopSim();
+  closePort('pos');
+  closePort('hdg');
+  closePort('base');
+  stopNtrip();
   if (process.platform !== 'darwin') app.quit();
 });
 app.on('activate', () => {
@@ -147,6 +152,14 @@ function parseNMEA(line) {
     }
     return { sentence: 'GSV', talker, numMsgs, msgNum, totalInView, sats };
   }
+  if (type === 'HDT') {
+    // True heading from the dual-antenna heading receiver: $--HDT,heading,T*cs
+    return { sentence: 'HDT', heading: f[1] ? parseFloat(f[1]) : null };
+  }
+  if (type === 'THS') {
+    // True heading + status: $--THS,heading,status*cs  (status A = valid/autonomous)
+    return { sentence: 'THS', heading: f[1] ? parseFloat(f[1]) : null, status: f[2] || null };
+  }
   return null;
 }
 
@@ -179,11 +192,11 @@ function accumulateGSV(g) {
 
 // ---------------- Serial handling ----------------
 
-function closePort() {
-  stopHealthMonitor();
-  if (port) {
-    try { port.close(); } catch (_) {}
-    port = null;
+function closePort(role) {
+  if (role === 'pos') stopHealthMonitor();
+  if (ports[role]) {
+    try { ports[role].close(); } catch (_) {}
+    ports[role] = null;
   }
 }
 
@@ -232,19 +245,43 @@ function stopHealthMonitor() {
   lastHealth = null;
 }
 
-// Shared NMEA -> renderer pipeline used by both the serial port and the simulator.
-function processNmeaLine(line) {
+// NMEA -> renderer pipeline. Lines from the position receiver ('pos') drive the
+// map, fix and satellites; lines from the heading receiver ('hdg', the C-RTK 2HP)
+// only yield heading.
+function processNmeaLine(line, role) {
+  if (role === 'hdg') {
+    const parsed = parseNMEA(line);
+    if (parsed && (parsed.sentence === 'HDT' || parsed.sentence === 'THS') && parsed.heading != null) {
+      if (win) win.webContents.send('gnss:heading', { heading: parsed.heading, source: parsed.sentence });
+    }
+    return;
+  }
   lastRawAt = Date.now();
   if (win) win.webContents.send('gnss:raw', line);
   const parsed = parseNMEA(line);
   if (!parsed) return;
+  if (parsed.sentence === 'GGA') lastGGA = line; // forwarded upstream to the NTRIP caster
   if (parsed.sentence === 'GSV') {
     const snapshot = accumulateGSV(parsed);
     if (snapshot && win) win.webContents.send('gnss:sats', snapshot);
     return;
   }
+  if (parsed.sentence === 'HDT' || parsed.sentence === 'THS') {
+    // The rover may itself be the dual-antenna 2HP — surface its heading too.
+    if (parsed.heading != null && win) win.webContents.send('gnss:heading', { heading: parsed.heading, source: parsed.sentence });
+    return;
+  }
   if (parsed.lat != null && parsed.lon != null) lastFixAt = Date.now();
   if (win) win.webContents.send('gnss:fix', parsed);
+}
+
+// Configure a Unicore UM982 (the C-RTK 2HP) as an RTK rover: apply incoming RTCM
+// for a fixed solution and emit true heading as NMEA HDT. These are runtime-only
+// commands (no SAVECONFIG), so they revert on the device's next power-cycle.
+function configureUnicoreRover(p) {
+  for (const cmd of ['MODE ROVER', 'GPGGA 1', 'GPHDT 1', 'GPGST 1']) {
+    try { p.write(cmd + '\r\n'); } catch (_) {}
+  }
 }
 
 ipcMain.handle('serial:list', async () => {
@@ -261,126 +298,278 @@ ipcMain.handle('serial:list', async () => {
   };
 });
 
-ipcMain.handle('serial:connect', async (_e, { path: devPath, baudRate }) => {
+ipcMain.handle('serial:connect', async (_e, { role, path: devPath, baudRate, unicore }) => {
   if (!SerialPort) return { error: 'serialport native module not loaded. Run: npm run rebuild' };
-  closePort();
-  stopSim();
+  if (role !== 'pos' && role !== 'hdg' && role !== 'base') return { error: 'unknown receiver role' };
+  closePort(role);
   return new Promise((resolve) => {
-    port = new SerialPort({ path: devPath, baudRate: baudRate || 38400 }, (err) => {
+    const p = new SerialPort({ path: devPath, baudRate: baudRate || 38400 }, (err) => {
       if (err) {
-        win.webContents.send('serial:status', { connected: false, error: err.message });
+        ports[role] = null;
+        win.webContents.send('serial:status', { role, connected: false, error: err.message });
         resolve({ error: err.message });
         return;
       }
-      win.webContents.send('serial:status', { connected: true, path: devPath, baudRate });
-      resetGsv();
-      startHealthMonitor();
+      win.webContents.send('serial:status', { role, connected: true, path: devPath, baudRate });
+      if (role === 'pos') { resetGsv(); startHealthMonitor(); }
+      if (role === 'pos' && unicore) configureUnicoreRover(p);
+      if (role === 'base') startBase(p);
       resolve({ ok: true });
     });
+    ports[role] = p;
 
-    const parser = port.pipe(new ReadlineParser({ delimiter: '\r\n' }));
-    parser.on('data', processNmeaLine);
-    port.on('error', (err) => {
-      stopHealthMonitor();
-      win.webContents.send('serial:status', { connected: false, error: err.message });
+    if (role === 'base') {
+      // The base outputs binary RTCM3, not NMEA lines — read it raw and relay.
+      p.on('data', (chunk) => relayBaseChunk(chunk));
+    } else {
+      const parser = p.pipe(new ReadlineParser({ delimiter: '\r\n' }));
+      parser.on('data', (line) => processNmeaLine(line, role));
+    }
+    p.on('error', (err) => {
+      if (role === 'pos') stopHealthMonitor();
+      win.webContents.send('serial:status', { role, connected: false, error: err.message });
     });
-    port.on('close', () => {
-      stopHealthMonitor();
-      win.webContents.send('serial:status', { connected: false });
+    p.on('close', () => {
+      if (role === 'pos') stopHealthMonitor();
+      if (role === 'base') { baseBroadcasting = false; emitBase('idle', 'Base disconnected.'); }
+      win.webContents.send('serial:status', { role, connected: false });
     });
   });
 });
 
-ipcMain.handle('serial:disconnect', async () => {
-  closePort();
-  win.webContents.send('serial:status', { connected: false });
+ipcMain.handle('serial:disconnect', async (_e, { role } = {}) => {
+  closePort(role);
+  win.webContents.send('serial:status', { role, connected: false });
   return { ok: true };
 });
 
-// ---------------- Simulator (test without hardware) ----------------
-// Emits realistic GNGGA/GNRMC sentences walking a small loop around a point,
-// reporting an RTK Fixed quality. Lets you verify the map pipeline now.
+// ---------------- NTRIP client (RTCM3 corrections -> receivers) ----------------
+// RTK needs a live stream of RTCM3 corrections written INTO the receiver. We open a
+// TCP connection to an NTRIP caster, request a mountpoint, and pipe the RTCM bytes
+// straight to the open serial port(s) — both the position and heading receivers.
+// VRS casters need the rover's position, so we resend the latest GGA upstream.
 
-function buildGGA(lat, lon, quality, sats, hdop, alt) {
-  const t = new Date();
-  const hh = String(t.getUTCHours()).padStart(2, '0');
-  const mm = String(t.getUTCMinutes()).padStart(2, '0');
-  const ss = String(t.getUTCSeconds()).padStart(2, '0');
-  const time = `${hh}${mm}${ss}.00`;
-  const latAbs = Math.abs(lat);
-  const latDeg = Math.floor(latAbs);
-  const latMin = ((latAbs - latDeg) * 60).toFixed(5);
-  const latStr = `${String(latDeg).padStart(2, '0')}${String(latMin).padStart(8, '0')}`;
-  const latHemi = lat >= 0 ? 'N' : 'S';
-  const lonAbs = Math.abs(lon);
-  const lonDeg = Math.floor(lonAbs);
-  const lonMin = ((lonAbs - lonDeg) * 60).toFixed(5);
-  const lonStr = `${String(lonDeg).padStart(3, '0')}${String(lonMin).padStart(8, '0')}`;
-  const lonHemi = lon >= 0 ? 'E' : 'W';
-  const body = `GNGGA,${time},${latStr},${latHemi},${lonStr},${lonHemi},${quality},${sats},${hdop},${alt},M,0.0,M,,`;
-  let cs = 0;
-  for (let i = 0; i < body.length; i++) cs ^= body.charCodeAt(i);
-  return `$${body}*${cs.toString(16).toUpperCase().padStart(2, '0')}`;
+let ntripSock = null;
+let ntripGgaTimer = null;
+let ntripBytes = 0;
+let ntripStopRequested = false;
+
+function emitNtrip(state, message) {
+  if (win) win.webContents.send('ntrip:status', { state, message, bytes: ntripBytes });
 }
 
-// Wrap an NMEA body (no leading $, no checksum) into a full sentence.
-function nmeaWrap(body) {
-  let cs = 0;
-  for (let i = 0; i < body.length; i++) cs ^= body.charCodeAt(i);
-  return `$${body}*${cs.toString(16).toUpperCase().padStart(2, '0')}`;
+function stopNtrip() {
+  ntripStopRequested = true;
+  if (ntripGgaTimer) { clearInterval(ntripGgaTimer); ntripGgaTimer = null; }
+  if (ntripSock) { try { ntripSock.destroy(); } catch (_) {} ntripSock = null; }
 }
 
-// Build the GSV message run for a list of {prn,elev,azim,snr} satellites.
-function buildGSV(sats, talker = 'GP') {
-  const numMsgs = Math.max(1, Math.ceil(sats.length / 4));
-  const lines = [];
-  for (let m = 0; m < numMsgs; m++) {
-    const chunk = sats.slice(m * 4, m * 4 + 4);
-    let body = `${talker}GSV,${numMsgs},${m + 1},${sats.length}`;
-    for (const s of chunk) body += `,${String(s.prn).padStart(2, '0')},${s.elev},${s.azim},${s.snr}`;
-    lines.push(nmeaWrap(body));
-  }
-  return lines;
-}
-
-function stopSim() {
-  if (simTimer) { clearInterval(simTimer); simTimer = null; }
-}
-
-ipcMain.handle('sim:start', async () => {
-  closePort();
-  stopSim();
-  // Center: New Delhi-ish; replace with your real base coords once known.
-  const baseLat = 28.6139;
-  const baseLon = 77.2090;
-  let theta = 0;
-  resetGsv();
-  win.webContents.send('serial:status', { connected: true, path: 'SIMULATOR', baudRate: 0 });
-  emitHealth('sim', 'Simulator running — this is fake test data, not a real GPS.');
-  simTimer = setInterval(() => {
-    theta += 0.15;
-    const r = 0.0003; // ~30 m loop
-    const lat = baseLat + r * Math.cos(theta) + (Math.random() - 0.5) * 1e-6;
-    const lon = baseLon + r * Math.sin(theta) + (Math.random() - 0.5) * 1e-6;
-    // Fake a constellation of 12 satellites with gently varying signal strength
-    // so the satellite/SNR bars animate even without hardware.
-    const sats = [];
-    for (let i = 0; i < 12; i++) {
-      sats.push({
-        prn: i + 1,
-        elev: 10 + ((i * 7) % 80),
-        azim: (i * 30) % 360,
-        snr: Math.max(0, Math.round(38 + 10 * Math.sin(theta + i))),
-      });
+// Write a chunk of RTCM3 to the rover + heading receivers (never back to the base).
+// Used by both the NTRIP client and the local base relay. Returns true if at least
+// one receiver took it.
+function writeRtcmToRovers(buf) {
+  let wrote = false;
+  for (const role of ['pos', 'hdg']) {
+    const p = ports[role];
+    if (p && p.isOpen) {
+      p.write(buf, () => {});
+      wrote = true;
     }
-    buildGSV(sats, 'GP').forEach(processNmeaLine);
-    processNmeaLine(buildGGA(lat, lon, 4, 28, 0.6, 220.5));
-  }, 1000);
+  }
+  return wrote;
+}
+
+function startNtrip(cfg) {
+  stopNtrip();
+  ntripStopRequested = false;
+  ntripBytes = 0;
+  const host = (cfg.host || '').trim();
+  const portNum = parseInt(cfg.port, 10) || 2101;
+  const mount = (cfg.mountpoint || '').trim().replace(/^\/+/, '');
+  const auth = Buffer.from(`${cfg.username || ''}:${cfg.password || ''}`).toString('base64');
+
+  emitNtrip('connecting', `Connecting to ${host}:${portNum}/${mount}…`);
+
+  const sock = net.connect(portNum, host, () => {
+    sock.write(
+      `GET /${mount} HTTP/1.1\r\n` +
+      `Host: ${host}:${portNum}\r\n` +
+      `Ntrip-Version: Ntrip/2.0\r\n` +
+      `User-Agent: NTRIP rtkgps/1.0\r\n` +
+      `Authorization: Basic ${auth}\r\n` +
+      `Accept: */*\r\n` +
+      `Connection: close\r\n\r\n`
+    );
+  });
+  ntripSock = sock;
+
+  let headerDone = false;
+  let headerBuf = Buffer.alloc(0);
+
+  const onRtcm = (buf) => {
+    if (!buf || !buf.length) return;
+    ntripBytes += buf.length;
+    const kb = (ntripBytes / 1024).toFixed(1);
+    if (writeRtcmToRovers(buf)) emitNtrip('streaming', `Streaming RTCM to receiver(s) — ${kb} KB.`);
+    else emitNtrip('streaming', `Receiving RTCM (${kb} KB) but no receiver connected — press Connect.`);
+  };
+
+  const beginStream = (rest) => {
+    headerDone = true;
+    emitNtrip('streaming', 'Streaming RTCM corrections to the receiver(s).');
+    // Resend the latest position GGA upstream now and periodically (VRS casters need it).
+    const pushGga = () => {
+      if (lastGGA && ntripSock && !ntripSock.destroyed) {
+        try { ntripSock.write(lastGGA + '\r\n'); } catch (_) {}
+      }
+    };
+    pushGga();
+    ntripGgaTimer = setInterval(pushGga, 10000);
+    onRtcm(rest);
+  };
+
+  sock.on('data', (chunk) => {
+    if (headerDone) { onRtcm(chunk); return; }
+    headerBuf = Buffer.concat([headerBuf, chunk]);
+    const text = headerBuf.toString('latin1');
+    const sep = text.indexOf('\r\n\r\n');
+    if (sep >= 0) {
+      const header = text.slice(0, sep);
+      if (/^(HTTP\/1\.[01] 200|ICY 200)/.test(header)) {
+        beginStream(headerBuf.slice(sep + 4));
+      } else {
+        let msg = header.split('\r\n')[0] || 'NTRIP request rejected.';
+        if (/ 401/.test(header)) msg = 'Authentication failed (401) — check username/password.';
+        else if (/ 404/.test(header)) msg = `Mountpoint "${mount}" not found (404).`;
+        else if (/SOURCETABLE/i.test(header)) msg = `Caster returned its source table — mountpoint "${mount}" is wrong or missing.`;
+        emitNtrip('error', msg);
+        stopNtrip();
+      }
+    } else if (/^ICY 200 OK\r\n/.test(text)) {
+      // NTRIP 1.0: a single status line, then the RTCM stream follows immediately.
+      beginStream(headerBuf.slice(text.indexOf('\r\n') + 2));
+    }
+  });
+
+  sock.on('error', (err) => {
+    if (!ntripStopRequested) emitNtrip('error', 'NTRIP connection error: ' + err.message);
+  });
+  sock.on('close', () => {
+    if (ntripGgaTimer) { clearInterval(ntripGgaTimer); ntripGgaTimer = null; }
+    if (!ntripStopRequested) emitNtrip('stopped', 'NTRIP connection closed.');
+  });
+}
+
+ipcMain.handle('ntrip:start', async (_e, cfg) => {
+  if (!cfg || !cfg.host || !cfg.mountpoint) return { error: 'host and mountpoint are required' };
+  startNtrip(cfg);
   return { ok: true };
 });
 
-ipcMain.handle('sim:stop', async () => {
-  stopSim();
-  win.webContents.send('serial:status', { connected: false });
+ipcMain.handle('ntrip:stop', async () => {
+  stopNtrip();
+  emitNtrip('stopped', 'NTRIP stopped.');
   return { ok: true };
 });
+
+// ---------------- Local base station (USB RTCM3 relay) ----------------
+// A second C-RTK 9Ps acting as the base. On connect we configure it via UBX:
+// put it into survey-in (TMODE3) and enable RTCM3 output, then relay its RTCM3
+// bytes straight to the rover + heading receivers. This is the offline,
+// no-internet, no-radio alternative to NTRIP.
+
+let baseBytes = 0;
+let baseBroadcasting = false;
+let baseRtcmTypes = new Set();
+
+// Scan a buffer for RTCM3 frames (0xD3 sync) and record their message numbers.
+// Best-effort: frames split across chunks are skipped, but recur, so all types
+// are seen over time. Lets us confirm the base sends 1005 (station coordinates).
+function scanRtcmTypes(buf) {
+  let i = 0;
+  while (i + 6 <= buf.length) {
+    if (buf[i] !== 0xd3) { i++; continue; }
+    const len = ((buf[i + 1] & 0x03) << 8) | buf[i + 2];
+    if (i + 3 + len + 3 > buf.length) break; // incomplete frame in this chunk
+    if (len >= 2) baseRtcmTypes.add((buf[i + 3] << 4) | (buf[i + 4] >> 4));
+    i += 3 + len + 3;
+  }
+}
+
+const BASE_SVIN_MIN_DUR = 30;        // minimum survey-in duration, seconds
+const BASE_SVIN_ACC_LIMIT = 100000;  // required survey-in accuracy, 0.1 mm units (= 10 m) — loose so it completes
+
+function emitBase(state, message) {
+  if (win) win.webContents.send('base:status', { state, message, bytes: baseBytes });
+}
+
+// --- Minimal UBX frame + CFG-VALSET builders (to configure the F9P base) ---
+function ubxFrame(cls, id, payload) {
+  const body = Buffer.concat([Buffer.from([cls, id, payload.length & 0xff, (payload.length >> 8) & 0xff]), payload]);
+  let a = 0, b = 0;
+  for (const byte of body) { a = (a + byte) & 0xff; b = (b + a) & 0xff; }
+  return Buffer.concat([Buffer.from([0xb5, 0x62]), body, Buffer.from([a, b])]);
+}
+
+// Build a UBX-CFG-VALSET from [{ key, value, size }]; layer 0x01 = RAM (applied now).
+function ubxValset(items, layer = 0x01) {
+  const parts = [Buffer.from([0x00, layer, 0x00, 0x00])];
+  for (const it of items) {
+    const k = Buffer.alloc(4);
+    k.writeUInt32LE(it.key >>> 0, 0);
+    let v;
+    if (it.size === 2) { v = Buffer.alloc(2); v.writeUInt16LE(it.value, 0); }
+    else if (it.size === 4) { v = Buffer.alloc(4); v.writeUInt32LE(it.value >>> 0, 0); }
+    else { v = Buffer.from([it.value & 0xff]); }
+    parts.push(k, v);
+  }
+  return ubxFrame(0x06, 0x8a, Buffer.concat(parts));
+}
+
+function configureBase(p) {
+  // 1) TMODE3 survey-in
+  p.write(ubxValset([
+    { key: 0x20030001, value: 1, size: 1 },                   // CFG-TMODE-MODE = survey-in
+    { key: 0x40030010, value: BASE_SVIN_MIN_DUR, size: 4 },   // CFG-TMODE-SVIN_MIN_DUR
+    { key: 0x40030011, value: BASE_SVIN_ACC_LIMIT, size: 4 }, // CFG-TMODE-SVIN_ACC_LIMIT
+  ]));
+  // 2) USB output protocols: RTCM3 on, NMEA off (relay stream is corrections only)
+  p.write(ubxValset([
+    { key: 0x10780004, value: 1, size: 1 }, // CFG-USBOUTPROT-RTCM3X = 1
+    { key: 0x10780002, value: 0, size: 1 }, // CFG-USBOUTPROT-NMEA   = 0
+  ]));
+  // 3) Enable the standard base RTCM3 messages on the USB port
+  p.write(ubxValset([
+    0x209102bf, // RTCM 1005  base station coordinates (USB)
+    0x20910361, // RTCM 1074  GPS MSM4
+    0x20910366, // RTCM 1084  GLONASS MSM4
+    0x2091036b, // RTCM 1094  Galileo MSM4
+    0x20910370, // RTCM 1124  BeiDou MSM4
+    0x20910306, // RTCM 1230  GLONASS code-phase biases
+  ].map((key) => ({ key, value: 1, size: 1 }))));
+}
+
+function startBase(p) {
+  baseBytes = 0;
+  baseBroadcasting = false;
+  baseRtcmTypes = new Set();
+  emitBase('configuring', 'Configuring base for survey-in…');
+  try { configureBase(p); } catch (e) { emitBase('error', 'Failed to configure base: ' + e.message); return; }
+  emitBase('surveying', 'Surveying in — waiting for the base to fix its position (~1–5 min)…');
+}
+
+function relayBaseChunk(chunk) {
+  if (!chunk || !chunk.length) return;
+  baseBytes += chunk.length;
+  // The base emits no RTCM until survey-in completes, so the first RTCM3 frame
+  // (0xD3 sync byte) marks the base as ready and broadcasting corrections.
+  scanRtcmTypes(chunk);
+  if (!baseBroadcasting && baseRtcmTypes.size) {
+    baseBroadcasting = true;
+  }
+  writeRtcmToRovers(chunk);
+  if (baseBroadcasting) {
+    const types = [...baseRtcmTypes].sort((a, b) => a - b).join(',');
+    emitBase('broadcasting', `Base broadcasting RTCM [${types}] to rover + 2HP — ${(baseBytes / 1024).toFixed(1)} KB relayed.`);
+  }
+}
